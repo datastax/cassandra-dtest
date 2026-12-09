@@ -21,6 +21,8 @@ from cassandra.query import SimpleStatement
 
 from dtest import Tester
 from tools.misc import generate_ssl_stores, new_node
+from .upgrade_base import (DSE_TO_HCD_JVM_ARGS, assert_node_runs_local_hcd, prepare_dse_schema_for_hcd,
+                           switches_dse_to_hcd)
 from .upgrade_manifest import (build_upgrade_pairs, jdk_compatible_steps, current_2_2_x,
                                current_3_0_x, current_3_11_x,
                                current_4_0_x, current_4_1_x, current_5_0_x,
@@ -368,7 +370,7 @@ class TestUpgrade(Tester):
         if self.cluster.__class__ != meta_family_class:
             logger.info("changing cluster type to {} (from {} bc {})".format(meta_family_class, self.cluster.__class__, meta))
             self.cluster.__class__ = meta_family_class
-            self.cluster._cassandra_version = None
+            self.cluster._cassandra_version = self.cluster.dse_username = self.cluster.dse_password = self.cluster.opscenter = None
             return True
         return False
 
@@ -436,13 +438,14 @@ class TestUpgrade(Tester):
         is_cc = self.test_version_metas[0].family in CC_FAMILIES
         if is_cc:
             pass  # CC removed all UDF config options
-        elif cluster.version() >= '5.0':
+        # the Cassandra version, not the product version: DSE 6.x is Cassandra 3.11/4.0 based and uses the old option names
+        elif cluster.cassandra_version() >= '5.0':
             cluster.set_configuration_options({'user_defined_functions_threads_enabled': 'true',
                                                'scripted_user_defined_functions_enabled': 'false'})
-        elif cluster.version() >= '3.0':
+        elif cluster.cassandra_version() >= '3.0':
             cluster.set_configuration_options({'enable_user_defined_functions': 'true',
                                                'enable_scripted_user_defined_functions': 'true'})
-        elif cluster.version() >= '2.2':
+        elif cluster.cassandra_version() >= '2.2':
             cluster.set_configuration_options({'enable_user_defined_functions': 'true'})
 
         if internode_ssl:
@@ -574,15 +577,25 @@ class TestUpgrade(Tester):
             nodes = self.cluster.nodelist()
 
         self.install_nodetool_legacy_parsing()
+
+        # nodes that are about to be switched from DSE to HCD, and the install dir they run now
+        dse_to_hcd_nodes = {node.name: node.get_install_dir() for node in nodes if switches_dse_to_hcd(node, version_meta.family)}
+        if dse_to_hcd_nodes:
+            # all nodes are still up here, the schema change has to be made while DSE runs
+            session = self.patient_cql_connection(self.cluster.nodelist()[0], protocol_version=self.protocol_version)
+            prepare_dse_schema_for_hcd(session)
+            session.cluster.shutdown()
+
         for node in nodes:
             logger.debug('Shutting down node: ' + node.name)
             node.drain()
             node.watch_log_for("DRAINED")
             node.stop(wait_other_notice=False)
 
-        family_changed = self.reinit_cluster_for_family(version_meta)
+        self.reinit_cluster_for_family(version_meta)
         for node in nodes:
-            if family_changed:
+            # in a rolling upgrade the cluster has already changed its class when the next node is upgraded
+            if node.__class__ != self.cluster.getNodeClass():
                 old_conf = node.get_conf_dir()
                 node.__class__ = self.cluster.getNodeClass()
                 new_conf = node.get_conf_dir()
@@ -608,8 +621,17 @@ class TestUpgrade(Tester):
             logger.debug('Starting %s on new version (%s)' % (node.name, version_meta.version))
             # Setup log4j / logback again (necessary moving from 2.0 -> 2.1):
             node.set_log_level("INFO")
-            node.start(wait_other_notice=400, wait_for_binary_proto=True,
-                       jvm_args=['-Dcassandra.disable_max_protocol_auto_override=true'])  # prevent protocol capping in mixed version clusters
+            jvm_args = ['-Dcassandra.disable_max_protocol_auto_override=true']  # prevent protocol capping in mixed version clusters
+            if node.name in dse_to_hcd_nodes:
+                jvm_args += DSE_TO_HCD_JVM_ARGS
+            node.start(wait_other_notice=400, wait_for_binary_proto=True, jvm_args=jvm_args)
+            if node.name in dse_to_hcd_nodes and version_meta.version.startswith('clone:'):
+                # the version of a local build is `clone:<dir>`, prove that this node really runs that build
+                session = self.patient_cql_connection(node, protocol_version=self.protocol_version)
+                try:
+                    assert_node_runs_local_hcd(node, version_meta.version[len('clone:'):], session, dse_to_hcd_nodes[node.name])
+                finally:
+                    session.cluster.shutdown()
             node.nodetool('upgradesstables -a')
 
     def _log_current_ver(self, current_version_meta):

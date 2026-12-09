@@ -6,6 +6,7 @@ import os
 from collections import namedtuple
 
 import ccmlib.repository
+from ccmlib import extension
 from ccmlib.cluster import Cluster
 from ccmlib.dse.dse_cluster import DseCluster
 from ccmlib.hcd.hcd_cluster import HcdCluster
@@ -39,7 +40,9 @@ CC4 = '4.0.11-cc4' # update if CC4 rebases off a newer C* version
 CC4_RE = re.compile(r'^4\.0\.\d+\.\d+$')
 CC5 = '5.0.2-cc5' # update if CC5 rebases off a newer C* version
 CC5_RE = re.compile(r'^5\.0\.\d+\.\d+$')
-# TODO – these don't work yet – how will HCD*_RE detection distinguish from CC*_RE
+# HCD has the same Cassandra versions as CC (HCD 1.x is CC4 based, HCD 2.x is CC5 based), so these can't tell HCD from CC
+# by version alone: they are only applied to the Cassandra version of an install dir that ccm recognizes as an HCD
+# distribution (see detect_hcd_family())
 HCD_1 = '4.0.11-hcd1' # update if CC4 rebases off a newer C* version
 HCD_1_RE = re.compile(r'^4\.0\.\d+\.\d+$')
 HCD_2 = '5.0.2-hcd2' # update if CC5 rebases off a newer C* version
@@ -58,7 +61,7 @@ RUN_STATIC_UPGRADE_MATRIX = os.environ.get('RUN_STATIC_UPGRADE_MATRIX', '').lowe
 def get_cluster_class(family):
     if family in (DSE_5_1, DSE_6_8, DSE_6_9):
         return DseCluster
-    elif family in (HCD_2,):
+    elif family in (HCD_1, HCD_2):
         return HcdCluster
     else:
         return Cluster
@@ -97,6 +100,22 @@ def set_config(config):
     set_version_family()
 
 
+def detect_hcd_family(install_dir, cassandra_version):
+    """
+    Returns the HCD version family (HCD_1 or HCD_2) of an install dir that ccm recognizes as HCD (the HCD source tree
+    root or the packaged distribution), from the Cassandra version string of its engine: 4.0.x.y is HCD 1.x, 5.0.x.y is HCD 2.x.
+    Raises RuntimeError for anything else, there is no fallback to another family.
+    """
+    if HCD_2_RE.match(cassandra_version):
+        return HCD_2
+    if HCD_1_RE.match(cassandra_version):
+        return HCD_1
+    raise RuntimeError("%s is an HCD install dir, but its Cassandra version '%s' is neither HCD 1.x (4.0.x.y) nor HCD 2.x (5.0.x.y). "
+                       "If this is not what you expect, check that JAVA_HOME is a JDK supported by HCD (11 or 17), the version is read "
+                       "by running `bin/hcd cassandra -v`. Otherwise please use a custom manifest (see upgrade_manifest.py)"
+                       % (install_dir, cassandra_version))
+
+
 def set_version_family():
     """
     Detects the version family (line) using dtest.py:CASSANDRA_VERSION_FROM_BUILD
@@ -115,13 +134,20 @@ def set_version_family():
     # Prefer CASSANDRA_VERSION if it's set in the environment. If not, use CASSANDRA_DIR
     if cassandra_version_slug:
         # fetch but don't build the specified C* version
-        ccm_repo_cache_dir, _ = ccmlib.repository.setup(cassandra_version_slug)
-        current_version = get_version_from_build(ccm_repo_cache_dir)
+        install_dir, _ = ccmlib.repository.setup(cassandra_version_slug)
     else:
-        current_version = get_version_from_build(cassandra_dir)
+        install_dir = cassandra_dir
+    # The family regexes below match the Cassandra version of the engine (e.g. 4.0.0.6918 for DSE 6.9.18, 5.0.7.0 for
+    # HCD 2.0.9), not the product version that is returned by default for DSE and HCD install dirs.
+    current_version = get_version_from_build(install_dir, cassandra=True)
+
+    # HCD can't be told apart from CC by its version, ask ccm what kind of distribution this is
+    hcd_family = detect_hcd_family(install_dir, current_version.vstring) if extension.get_cluster_class(install_dir) is HcdCluster else None
 
     # TODO add a new item whenever Cassandra is branched
-    if DSE_5_1_RE.match(current_version.vstring):
+    if hcd_family:
+        version_family = hcd_family
+    elif DSE_5_1_RE.match(current_version.vstring):
         version_family = DSE_5_1
     elif DSE_6_8_RE.match(current_version.vstring):
         version_family = DSE_6_8
@@ -217,8 +243,8 @@ current_4_0_x = VersionMeta(name='current_4_0_x', family=CASSANDRA_4_0, variant=
 
 indev_dse_6_8 = VersionMeta(name='indev_dse_6_8', family=DSE_6_8, variant='indev', version='alias:bdp/6.8-dev', min_proto_v=3, max_proto_v=4, java_versions=(8,)) # FIXME also support proto_v=65+66 ("dse-v1" and "dse-v2")
 current_dse_6_8 = VersionMeta(name='current_dse_6_8', family=DSE_6_8, variant='current', version='6.8.64', min_proto_v=3, max_proto_v=4, java_versions=(8,)) # FIXME also support proto_v=65+66 ("dse-v1" and "dse-v2")
-indev_dse_6_9 = VersionMeta(name='indev_dse_6_9', family=DSE_6_8, variant='indev', version='alias:bdp/6.9-dev', min_proto_v=3, max_proto_v=4, java_versions=(11,)) # FIXME also support proto_v=65+66 ("dse-v1" and "dse-v2")
-current_dse_6_9 = VersionMeta(name='current_dse_6_9', family=DSE_6_8, variant='current', version='6.9.24', min_proto_v=3, max_proto_v=4, java_versions=(11,)) # FIXME also support proto_v=65+66 ("dse-v1" and "dse-v2")
+indev_dse_6_9 = VersionMeta(name='indev_dse_6_9', family=DSE_6_9, variant='indev', version='alias:bdp/6.9-dev', min_proto_v=3, max_proto_v=4, java_versions=(11,)) # FIXME also support proto_v=65+66 ("dse-v1" and "dse-v2")
+current_dse_6_9 = VersionMeta(name='current_dse_6_9', family=DSE_6_9, variant='current', version='6.9.24', min_proto_v=3, max_proto_v=4, java_versions=(11,)) # FIXME also support proto_v=65+66 ("dse-v1" and "dse-v2")
 
 indev_cc4 = VersionMeta(name='indev_cc4', family=CC4, variant='indev', version='github:datastax/main', min_proto_v=3, max_proto_v=4, java_versions=(11,))
 # TODO - HCD-128
@@ -227,8 +253,13 @@ current_hcd_1 = VersionMeta(name='current_hcd_1', family=HCD_1, variant='current
 
 
 indev_cc5 = VersionMeta(name='indev_cc5', family=CC5, variant='indev', version='github:datastax/main-5.0', min_proto_v=4, max_proto_v=5, java_versions=(11,17,22))
-# TODO - HCD-128
-#indev_hcd_2_0 = VersionMeta(name='current_hcd_2_0', family=HCD_2_0, variant='indev', version='xxx', min_proto_v=4, max_proto_v=5, java_versions=(11,17,22))
+# indev_hcd_2_0 can only be tested against a local HCD build (--cassandra-dir pointing at the HCD source tree or at its
+# packaged distribution): there is no released/downloadable HCD to resolve it to, and none must be used as a fallback.
+# Its version is therefore a placeholder that is never resolved: build_upgrade_pairs() replaces it with the local build
+# (clone_with_local_env_version) when the environment is HCD 2, and skips this target in every other case
+# (see LOCAL_BUILD_ONLY_METAS).
+indev_hcd_2_0 = VersionMeta(name='indev_hcd_2_0', family=HCD_2, variant='indev', version='unresolved-local-hcd-build-use---cassandra-dir', min_proto_v=4, max_proto_v=5, java_versions=(11,17))
+LOCAL_BUILD_ONLY_METAS = (indev_hcd_2_0,)
 
 indev_4_1_x = VersionMeta(name='indev_4_1_x', family=CASSANDRA_4_1, variant='indev', version='github:apache/cassandra-4.1', min_proto_v=4, max_proto_v=5, java_versions=(8,11))
 current_4_1_x = VersionMeta(name='current_4_1_x', family=CASSANDRA_4_1, variant='current', version='4.1.10', min_proto_v=4, max_proto_v=5, java_versions=(8,11))
@@ -272,9 +303,11 @@ MANIFEST = {
     #indev_dse_5_1: [indev_cc4], # FIXME HCD-149
     current_dse_5_1: [indev_cc4],
     #indev_dse_6_8: [indev_cc4, indev_cc5], # FIXME HCD-149
-    current_dse_6_8: [indev_cc4, indev_cc5],
+    # Direct DSE 6.x -> HCD 2.0 is NOT verified by any documentation (the documented DSE upgrade path is to HCD 1.x, see
+    # dse-hcd-handover/STATE.md section 8), these pairs only exist to find out whether it works. Not added for DSE 5.1.
+    current_dse_6_8: [indev_cc4, indev_cc5, indev_hcd_2_0],
     #indev_dse_6_9: [indev_cc4, indev_cc5], # FIXME HCD-149
-    current_dse_6_9: [indev_cc4, indev_cc5]
+    current_dse_6_9: [indev_cc4, indev_cc5, indev_hcd_2_0]
     # TODO these below will need to be added to above, where applicable
     #indev_hcd_1_2: [indev_cc4, indev_cc5, current_hcd_1_2, indev_hcd_2_0]
     #current_hcd_1_2: [indev_cc4, indev_hcd_1_2, indev_cc5, current_hcd_1_2, indev_hcd_2_0]
@@ -379,6 +412,16 @@ def build_upgrade_pairs():
             if not (origin_meta and destination_meta):  # None means we don't care about that version, which means we don't care about iterations involving it either
                 logger.debug("skipping class creation as a version is undefined (this is normal), versions: {} and {}".format(origin_meta, destination_meta))
                 continue
+
+            if destination_meta in LOCAL_BUILD_ONLY_METAS:
+                if RUN_STATIC_UPGRADE_MATRIX:
+                    logger.warning("skipping {} -> {}: it can only run against a local build and there is no static artifact for {}"
+                                   .format(origin_meta.name, destination_meta.name, destination_meta.name))
+                    continue
+                if not destination_meta.matches_current_env_version_family:
+                    logger.info("skipping {} -> {}: it needs a local build of {}, pass it with --cassandra-dir (the current env is {})"
+                                .format(origin_meta.name, destination_meta.name, destination_meta.family, VERSION_FAMILY))
+                    continue
 
             if not _have_common_proto(origin_meta, destination_meta):
                 logger.debug("skipping class creation, no compatible protocol version between {} and {}".format(origin_meta.name, destination_meta.name))

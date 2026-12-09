@@ -17,6 +17,98 @@ Note: Only define the LOCAL_GIT_REPO env var if you are testing upgrade to a _si
 #### Customizing the upgrade path
 In most cases the above instructions are what you probably need to do. However, in some instances you may need to further customize the upgrade paths being used, or point to non-local code. This simple [example pr](https://github.com/riptano/cassandra-dtest/pull/1282) demonstrates the basic procedure for building custom upgrade paths; these paths will supercede the normal upgrade tests when run in this fashion.
 
+#### DSE → HCD with a local build
+These instructions upgrade a DSE cluster to a locally built HCD. No new options are needed: the
+local HCD is the existing `--cassandra-dir`. There is no fallback to a downloaded or released HCD;
+if `--cassandra-dir` is not an HCD build, the dedicated test skips with an explicit message.
+
+Requirements:
+- Java 11 as the active JDK (`JAVA_HOME` set, `java -version` checked). DSE 6.9 and HCD run on Java 11.
+  DSE 6.8 needs Java 8 and `JAVA8_HOME`.
+- A locally built HCD, e.g. `/path/to/hcd` (the packaged distribution is found under
+  `distribution/hcd/target/hcd`).
+- The DSE source version available in the ccm repository (`~/.ccm/repository/<version>`), or downloadable
+  with credentials in `~/.ccm/.dse.ini`.
+- `cassandra-ccm` with HCD support on `PYTHONPATH`.
+
+Dedicated test (2 nodes, DSE → local HCD, with a check that the local jars are the ones running):
+
+> PYTHONPATH=/path/to/cassandra-ccm bin/pytest --execute-upgrade-tests --cassandra-dir=/path/to/hcd upgrade_tests/dse_to_hcd_upgrade_test.py -v -s
+
+The DSE source defaults to `current_dse_6_9.version` from the manifest. To use a DSE directory that
+is already unpacked, set `DTEST_DSE_SOURCE_DIR`:
+
+> DTEST_DSE_SOURCE_DIR=~/.ccm/repository/6.9.18 PYTHONPATH=/path/to/cassandra-ccm bin/pytest --execute-upgrade-tests --cassandra-dir=/path/to/hcd upgrade_tests/dse_to_hcd_upgrade_test.py -v -s
+
+Matrix test (the generated `TestUpgrade_current_dse_6_9_To_indev_hcd_2_0` class). Select the class
+explicitly; a bare `-k test_parallel_upgrade` also selects unrelated classes:
+
+> PYTHONPATH=/path/to/cassandra-ccm bin/pytest --execute-upgrade-tests --cassandra-dir=/path/to/hcd --upgrade-version-selection=releases --upgrade-source-filter=current_dse_6_9 --upgrade-target-filter=indev_hcd_2_0 "upgrade_tests/upgrade_through_versions_test.py::TestUpgrade_current_dse_6_9_To_indev_hcd_2_0::test_parallel_upgrade" -v -s
+
+What the harness does for DSE → HCD, because HCD does not start on DSE data as is:
+- Before stopping DSE it drops the `dse_insights_local` and `dse_system_local` keyspaces. They use
+  `LocalStrategy`, which HCD rejects at startup (`AssertionError: LocalStrategy should not be used`).
+- It starts HCD with `-Dcassandra.ignore_dc=true`, because DSE records datacenter `Cassandra` and
+  HCD's snitch reports `datacenter1`.
+- After each node starts on HCD it verifies the node runs the local build: install dir, node class,
+  `release_version`, the classpath, and the open `hcd-core`/`dse-db` jars all have to come from the
+  `--cassandra-dir` build. The test fails if they do not.
+
+How the dedicated test runs ([dse_to_hcd_upgrade_test.py](dse_to_hcd_upgrade_test.py)):
+1. start 2 DSE nodes (`DseNode`) and write `ks.data` (100 rows, `CL=ALL`); record the schema;
+2. drop the DSE `LocalStrategy` keyspaces, drain and stop the nodes;
+3. switch each node to `HcdNode` with `clone:<--cassandra-dir>` and start it on HCD;
+4. check that every node runs the local build (see above), that `ks` is still there, run
+   `nodetool upgradesstables -a`, and compare schema and rows on every node at `CL=ALL`;
+5. write 10 more rows on HCD and read all rows back from every node.
+
+The test is marked `upgrade_test`, so it only runs with `--execute-upgrade-tests`. It skips with an explicit
+message when `--cassandra-dir` is not an HCD build, so it is harmless in runs against other products.
+
+`--cassandra-dir` may be the HCD source tree (it is resolved to `distribution/hcd/target/hcd`, which `./mvnw verify`
+creates) or the packaged distribution itself. If neither contains a runnable HCD, ccm fails with the build instructions.
+
+What the matrix test needs in addition:
+- the manifest DSE version (`current_dse_6_9.version`) in `~/.ccm/repository`, or downloadable (credentials in
+  `~/.ccm/.dse.ini` or a `[repositories] dse` entry in `~/.ccm/config`). `DTEST_DSE_SOURCE_DIR` is only read by the
+  dedicated test;
+- `ccm` as installed from `requirements.txt` (`cassandra-ccm@converged-cassandra`) has to contain the HCD changes of
+  the same ticket (HCD-651). When working from a checkout, put it on `PYTHONPATH` as shown above.
+
+Where the DSE → HCD pair comes from: `upgrade_manifest.py` maps `current_dse_6_8` and `current_dse_6_9` to the target
+`indev_hcd_2_0`. That target has no version of its own: it only exists when `--cassandra-dir` is an HCD build, and then
+its version becomes `clone:<--cassandra-dir>`. With any other `--cassandra-dir` it is skipped (INFO), and with
+`RUN_STATIC_UPGRADE_MATRIX` it is skipped with a WARNING, so there is no download or fallback to a released HCD.
+The pair is only generated with `--upgrade-version-selection releases` or `all`; the default `indev` does not include it.
+`--upgrade-version-selection all --upgrade-target-version-only` (what the dtest-upgrade CI target uses) includes it when
+`--cassandra-dir` is HCD.
+
+Known limits (tested 2026-12-09 on macOS arm64, DSE 6.9.18 → HCD 2.0.9-SNAPSHOT, Java 11):
+- Verified: the dedicated test and `test_parallel_upgrade` of the matrix class.
+- Not verified: `test_rolling_upgrade` (the continuous writer uses `multiprocessing` with the `spawn` start method and
+  `Queue.qsize`, which do not work on macOS, so it never reaches the upgrade), the internode-SSL variants (DSE 6.9
+  rejects `server_encryption_options.enabled`; the ccm changes of HCD-267 for SSL are not ported), DSE 6.8 → HCD
+  (needs Java 8 for DSE 6.8 and Java 11 for HCD, and `JAVA8_HOME`/`JAVA11_HOME`). Run these on Linux.
+- On macOS DSE logs `Collectd is only supported on Linux` at ERROR level. The dedicated test ignores it, the matrix
+  class does not, so the matrix test reports a teardown error although its body passed.
+- Dropping `dse_insights_local` and `dse_system_local` loses the local DSE Insights data. The other DSE-only keyspaces
+  (`dse_system`, `dse_leases`, `solr_admin`, `dse_insights`, `system_backups`, `dse_perf`, `dse_security`) are kept and
+  HCD starts with them.
+- Only a simple schema (one table, 100 rows) was upgraded. Whether a direct DSE → HCD 2.0 upgrade is supported for
+  real data (search, graph, security, DSE-specific table options) is not documented by the HCD project and not covered.
+
+Troubleshooting:
+- `AssertionError: LocalStrategy should not be used` when HCD starts: a DSE `LocalStrategy` keyspace was not dropped.
+- `Cannot start node if snitch's data center (datacenter1) differs from previous data center (Cassandra)`: the node
+  was started without `-Dcassandra.ignore_dc=true`.
+- `Found multiple HCD core jar files`: `--cassandra-dir` points to something that holds several `hcd-core` jars; use the
+  packaged `distribution/hcd/target/hcd` or run `./mvnw verify` again.
+- `AttributeError: 'DseCluster' object has no attribute 'opscenter'`: the cluster class was swapped without resetting
+  `dse_username`, `dse_password` and `opscenter` (fixed in `TestUpgrade.reinit_cluster_for_family`).
+- `ValueError` about DSE credentials although the version is cached: `DseCluster.load_from_repository` wants
+  `~/.ccm/.dse.ini` even for cached versions. Provide the file; the dedicated test with `DTEST_DSE_SOURCE_DIR` does not
+  need it.
+
 # How the tests work
 
 ### High level
