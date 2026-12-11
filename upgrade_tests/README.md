@@ -31,9 +31,19 @@ Requirements:
   with credentials in `~/.ccm/.dse.ini`.
 - `cassandra-ccm` with HCD support on `PYTHONPATH`.
 
-Dedicated test (2 nodes, DSE → local HCD, with a check that the local jars are the ones running):
+`--cassandra-dir` may be an HCD 2.x build (source tree or its packaged distribution) or a packaged HCD 1.x
+distribution such as an unpacked `hcd-1.2.7`; the family is detected from the build.
 
-> PYTHONPATH=/path/to/cassandra-ccm bin/pytest --execute-upgrade-tests --cassandra-dir=/path/to/hcd upgrade_tests/dse_to_hcd_upgrade_test.py -v -s
+Dedicated tests (DSE → local HCD, with a check that the local jars are the ones running), two of them:
+- `test_dse_to_local_hcd_upgrade`: 2 nodes, all stopped, then all started on HCD.
+- `test_dse_to_local_hcd_rolling_upgrade`: 3 nodes, one at a time is switched to HCD while the others keep running DSE.
+  DSE and HCD nodes are in one cluster in between, so it is expected to fail wherever the two can not talk to each
+  other (see the known limits).
+
+> PYTHONPATH=/path/to/cassandra-ccm bin/pytest --execute-upgrade-tests --cassandra-dir=/path/to/hcd upgrade_tests/dse_to_hcd_upgrade_test.py -v -s -p no:flaky
+
+`-p no:flaky` keeps the `flaky` plugin from re-running a failed test, which doubles the run time of a failure (the
+rolling test waits up to 400 s for the first HCD node to be noticed by the DSE nodes before it fails).
 
 The DSE source defaults to `current_dse_6_9.version` from the manifest. To use a DSE directory that
 is already unpacked, set `DTEST_DSE_SOURCE_DIR`:
@@ -83,8 +93,17 @@ The pair is only generated with `--upgrade-version-selection releases` or `all`;
 `--upgrade-version-selection all --upgrade-target-version-only` (what the dtest-upgrade CI target uses) includes it when
 `--cassandra-dir` is HCD.
 
-Known limits (tested 2026-12-09 on macOS arm64, DSE 6.9.18 → HCD 2.0.9-SNAPSHOT, Java 11):
-- Verified: the dedicated test and `test_parallel_upgrade` of the matrix class.
+Known limits (tested 2026-12-09 on macOS arm64, DSE 6.9.18 → HCD 2.0.9-SNAPSHOT and HCD 1.2.7, Java 11):
+- Verified: the stop-all dedicated test against HCD 2.0.9-SNAPSHOT and HCD 1.2.7, and `test_parallel_upgrade` of the
+  matrix class against HCD 2.0.9-SNAPSHOT.
+- The rolling dedicated test (`test_dse_to_local_hcd_rolling_upgrade`) **fails at its first step against both HCD
+  2.0.9-SNAPSHOT and HCD 1.2.7**: the first node that is restarted on HCD is never seen as UP by the DSE nodes (400 s
+  timeout, `Missing: ['127.0.0.1:7000.* is now UP']`). With HCD 1.2.7 the DSE nodes log
+  `Peer /127.0.0.1:7000 has a version (102) that is incompatible with the version this node can handle (1536)` and
+  `Error reading SCHEMA.PULL response message ...: Unknown column memtable in table system_schema.tables`; with HCD
+  2.0.9-SNAPSHOT the HCD node logs `failed to connect ... ClosedChannelException` towards the DSE nodes (the DSE side was
+  not captured). So a cluster with DSE 6.9 and HCD nodes in it does not form, and DSE → HCD has to be done with the whole
+  cluster down. The test stays in the suite as the check for a future HCD (or DSE) that can be mixed.
 - Not verified: `test_rolling_upgrade` (the continuous writer uses `multiprocessing` with the `spawn` start method and
   `Queue.qsize`, which do not work on macOS, so it never reaches the upgrade), the internode-SSL variants (DSE 6.9
   rejects `server_encryption_options.enabled`; the ccm changes of HCD-267 for SSL are not ported), DSE 6.8 → HCD

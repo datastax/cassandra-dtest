@@ -59,6 +59,21 @@ def _jar_dirs_of_classpath(classpath):
     return dirs
 
 
+def _read_process(process, attribute, attempts=10):
+    """
+    process.cmdline() / process.open_files() of a JVM that has only just been started can fail on macOS with
+    AccessDenied (sysctl(KERN_PROCARGS2) -> EIO) while the process is still being set up, so the read is retried.
+    A process that stays unreadable still fails the test.
+    """
+    for attempt in range(attempts):
+        try:
+            return getattr(process, attribute)()
+        except psutil.AccessDenied:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(1)
+
+
 def assert_node_runs_local_hcd(node, local_build_dir, session, previous_install_dir=None):
     """
     Proves that `node` is running the HCD build in `local_build_dir` (the --cassandra-dir that was supplied: the HCD
@@ -82,14 +97,14 @@ def assert_node_runs_local_hcd(node, local_build_dir, session, previous_install_
         "{} reports release_version {}, the supplied HCD build is {}".format(node.name, release_version, expected_version.vstring)
 
     process = psutil.Process(node.pid)
-    cmdline = process.cmdline()
+    cmdline = _read_process(process, 'cmdline')
     assert '-Dhcd.server_process' in cmdline, "{} is not an HCD server process: {}".format(node.name, cmdline)
     classpath = cmdline[cmdline.index('-cp') + 1]
     classpath_dirs = _jar_dirs_of_classpath(classpath)
     for jar_dir in ('lib', os.path.join('resources', 'cassandra', 'lib')):
         assert os.path.join(expected_home, jar_dir) in classpath_dirs, \
             "the classpath of {} does not contain {} of {}: {}".format(node.name, jar_dir, expected_home, classpath)
-    open_jars = {os.path.realpath(f.path) for f in process.open_files() if f.path.endswith('.jar')}
+    open_jars = {os.path.realpath(f.path) for f in _read_process(process, 'open_files') if f.path.endswith('.jar')}
     local_jars = {j for j in open_jars if j.startswith(expected_home + os.sep)}
     assert any(os.path.basename(j).startswith('hcd-core-') for j in local_jars), \
         "{} has no hcd-core jar of {} open: {}".format(node.name, expected_home, sorted(open_jars))
