@@ -1,6 +1,7 @@
 import pytest
 import glob
 import os
+import psutil
 import shutil
 import time
 import logging
@@ -469,9 +470,25 @@ class DTestSetup(object):
                     os.rmdir(self.test_path)
                     self.cleanup_last_test_dir()
 
+    def cleanup_subprocs(self):
+        for s in self.subprocs:
+            if s.is_alive():
+                try:
+                    psutil.Process(s.pid).kill()
+                except Exception:
+                    logger.debug("Error terminating subprocess. There could be a lingering process.")
+            try:
+                s.join(timeout=5)
+            except Exception:
+                pass
+        self.subprocs = []
+
     def cleanup_connections(self):
         for con in self.connections:
-            con.cluster.shutdown()
+            try:
+                con.cluster.shutdown()
+            except Exception as e:
+                logger.debug("Error shutting down connection: %s", e)
         self.connections = []
 
     def cleanup_and_replace_cluster(self):

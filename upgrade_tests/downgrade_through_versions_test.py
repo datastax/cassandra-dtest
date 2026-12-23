@@ -149,30 +149,30 @@ class TestDowngrade(Tester):
 
         if rolling:
             write_proc, verify_proc, verification_queue = self._start_continuous_write_and_verify(wait_for_rowcount=5000)
+            try:
+                # downgrade one node at a time
+                target_meta = self.test_version_metas[1]
+                for num, node in enumerate(self.cluster.nodelist()):
+                    time.sleep(60)
 
-            # downgrade one node at a time
-            target_meta = self.test_version_metas[1]
-            for num, node in enumerate(self.cluster.nodelist()):
-                time.sleep(60)
+                    self.downgrade_to_version(target_meta, partial=True, nodes=(node,), internode_ssl=internode_ssl)
 
-                self.downgrade_to_version(target_meta, partial=True, nodes=(node,), internode_ssl=internode_ssl)
+                    logger.debug(str(self.fixture_dtest_setup.subprocs))
+                    self._check_on_subprocs(self.fixture_dtest_setup.subprocs)
+                    logger.debug('Successfully downgraded %d of %d nodes to %s' %
+                          (num + 1, len(self.cluster.nodelist()), target_meta.version))
 
-                logger.debug(str(self.fixture_dtest_setup.subprocs))
-                self._check_on_subprocs(self.fixture_dtest_setup.subprocs)
-                logger.debug('Successfully downgraded %d of %d nodes to %s' %
-                      (num + 1, len(self.cluster.nodelist()), target_meta.version))
+                self.cluster.set_install_dir(version=target_meta.version)
+                self.install_nodetool_legacy_parsing()
+                self.fixture_dtest_setup.reinitialize_cluster_for_different_version()
 
-            self.cluster.set_install_dir(version=target_meta.version)
-            self.install_nodetool_legacy_parsing()
-            self.fixture_dtest_setup.reinitialize_cluster_for_different_version()
-
-            # Stop write processes
-            write_proc.terminate()
-            self._check_on_subprocs([verify_proc])
-            self._wait_until_queue_condition('writes pending verification', verification_queue, operator.le, 0, max_wait_s=1200)
-            self._check_on_subprocs([verify_proc])
-
-            self._terminate_subprocs()
+                # Stop write processes
+                write_proc.terminate()
+                self._check_on_subprocs([verify_proc])
+                self._wait_until_queue_condition('writes pending verification', verification_queue, operator.le, 0, max_wait_s=1200)
+                self._check_on_subprocs([verify_proc])
+            finally:
+                self._terminate_subprocs()
         else:
             # parallel downgrade
             self._write_values()
@@ -249,10 +249,6 @@ class TestDowngrade(Tester):
         for opt in CC5_CONFIG_OPTIONS_TO_PRUNE:
             node.set_configuration_options({opt: None})
 
-    def tearDown(self):
-        self._terminate_subprocs()
-        super(TestDowngrade, self).tearDown()
-
     def _check_on_subprocs(self, subprocs):
         subproc_statuses = [s.is_alive() for s in subprocs]
         if not all(subproc_statuses):
@@ -264,13 +260,7 @@ class TestDowngrade(Tester):
             raise RuntimeError(message)
 
     def _terminate_subprocs(self):
-        for s in self.fixture_dtest_setup.subprocs:
-            if s.is_alive():
-                try:
-                    psutil.Process(s.pid).kill()
-                except Exception:
-                    logger.debug("Error terminating subprocess. There could be a lingering process.")
-                    pass
+        self.fixture_dtest_setup.cleanup_subprocs()
 
     def _log_current_ver(self, current_version_meta):
         vers = [m.version for m in self.test_version_metas]

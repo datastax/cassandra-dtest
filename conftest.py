@@ -366,9 +366,8 @@ def fixture_dtest_setup(request,
     reset_environment_vars(initial_environment)
     dtest_setup.jvm_args = []
 
-    for con in dtest_setup.connections:
-        con.cluster.shutdown()
-    dtest_setup.connections = []
+    dtest_setup.cleanup_subprocs()
+    dtest_setup.cleanup_connections()
 
     failed = False
     try:

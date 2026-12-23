@@ -475,35 +475,35 @@ class TestUpgrade(Tester):
         if rolling:
             # start up processes to write and verify data
             write_proc, verify_proc, verification_queue = self._start_continuous_write_and_verify(wait_for_rowcount=5000)
+            try:
+                # upgrade through versions
+                for version_meta in self.test_version_metas[1:]:
 
-            # upgrade through versions
-            for version_meta in self.test_version_metas[1:]:
+                    for num, node in enumerate(self.cluster.nodelist()):
+                        # sleep (sigh) because driver needs extra time to keep up with topo and make quorum possible
+                        # this is ok, because a real world upgrade would proceed much slower than this programmatic one
+                        # additionally this should provide more time for timeouts and other issues to crop up as well, which we could
+                        # possibly "speed past" in an overly fast upgrade test
+                        time.sleep(60)
 
-                for num, node in enumerate(self.cluster.nodelist()):
-                    # sleep (sigh) because driver needs extra time to keep up with topo and make quorum possible
-                    # this is ok, because a real world upgrade would proceed much slower than this programmatic one
-                    # additionally this should provide more time for timeouts and other issues to crop up as well, which we could
-                    # possibly "speed past" in an overly fast upgrade test
-                    time.sleep(60)
+                        self.upgrade_to_version(version_meta, partial=True, nodes=(node,), internode_ssl=internode_ssl)
 
-                    self.upgrade_to_version(version_meta, partial=True, nodes=(node,), internode_ssl=internode_ssl)
+                        logger.debug(str(self.fixture_dtest_setup.subprocs))
+                        self._check_on_subprocs(self.fixture_dtest_setup.subprocs)
+                        logger.debug('Successfully upgraded %d of %d nodes to %s' %
+                              (num + 1, len(self.cluster.nodelist()), version_meta.version))
+                    self.cluster.set_install_dir(version=version_meta.version)
+                    self.install_nodetool_legacy_parsing()
+                    self.fixture_dtest_setup.reinitialize_cluster_for_different_version()
 
-                    logger.debug(str(self.fixture_dtest_setup.subprocs))
-                    self._check_on_subprocs(self.fixture_dtest_setup.subprocs)
-                    logger.debug('Successfully upgraded %d of %d nodes to %s' %
-                          (num + 1, len(self.cluster.nodelist()), version_meta.version))
-                self.cluster.set_install_dir(version=version_meta.version)
-                self.install_nodetool_legacy_parsing()
-                self.fixture_dtest_setup.reinitialize_cluster_for_different_version()
-
-            # Stop write processes
-            write_proc.terminate()
-            # wait for the verification queue's to empty (and check all rows) before continuing
-            self._check_on_subprocs([verify_proc])  # make sure the verification processes are running still
-            self._wait_until_queue_condition('writes pending verification', verification_queue, operator.le, 0, max_wait_s=1200)
-            self._check_on_subprocs([verify_proc])  # make sure the verification processes are running still
-
-            self._terminate_subprocs()
+                # Stop write processes
+                write_proc.terminate()
+                # wait for the verification queue's to empty (and check all rows) before continuing
+                self._check_on_subprocs([verify_proc])  # make sure the verification processes are running still
+                self._wait_until_queue_condition('writes pending verification', verification_queue, operator.le, 0, max_wait_s=1200)
+                self._check_on_subprocs([verify_proc])  # make sure the verification processes are running still
+            finally:
+                self._terminate_subprocs()
         # not a rolling upgrade, do everything in parallel:
         else:
             # upgrade through versions
@@ -531,12 +531,6 @@ class TestUpgrade(Tester):
 
         cluster.stop()
 
-    def tearDown(self):
-        # just to be super sure we get cleaned up
-        self._terminate_subprocs()
-
-        super(TestUpgrade, self).tearDown()
-
     def _check_on_subprocs(self, subprocs):
         """
         Check on given subprocesses.
@@ -553,13 +547,7 @@ class TestUpgrade(Tester):
             raise RuntimeError(message)
 
     def _terminate_subprocs(self):
-        for s in self.fixture_dtest_setup.subprocs:
-            if s.is_alive():
-                try:
-                    psutil.Process(s.pid).kill()  # with fire damnit
-                except Exception:
-                    logger.debug("Error terminating subprocess. There could be a lingering process.")
-                    pass
+        self.fixture_dtest_setup.cleanup_subprocs()
 
     def upgrade_to_version(self, version_meta, partial=False, nodes=None, internode_ssl=False):
         """
